@@ -1,0 +1,175 @@
+name: Build dependency packs
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-packs.yml']
+  workflow_dispatch:
+    inputs:
+      game_commit:
+        description: 'Full commit SHA of Dorfplatformer-Timetravel containing the dependency lock'
+        required: false
+        type: string
+        default: 'ebfbbf949f099ca3639fb1b59e6504a3df33b5fc'
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    name: Dependency pack (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    concurrency:
+      group: dependency-pack-${{ matrix.target }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            os: windows-latest
+            windows_arch: x64
+          - target: windows-x86
+            os: windows-latest
+            windows_arch: x86
+          - target: linux-x64
+            os: ubuntu-latest
+          - target: ios-arm64
+            os: macos-latest
+          - target: android-universal
+            os: ubuntu-latest
+    steps:
+      - name: Validate game recipe commit
+        id: source
+        shell: bash
+        env:
+          GAME_COMMIT: ${{ inputs.game_commit || 'ebfbbf949f099ca3639fb1b59e6504a3df33b5fc' }}
+        run: |
+          set -euo pipefail
+          [[ "$GAME_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          echo "commit=$GAME_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout only game dependency recipes
+        uses: actions/checkout@v4
+        with:
+          repository: Benno111/Dorfplatformer-Timetravel
+          ref: ${{ steps.source.outputs.commit }}
+          path: game
+          persist-credentials: false
+          sparse-checkout: |
+            comp
+            cmake/vcpkg-triplets
+            ${{ matrix.target == 'android-universal' && 'deps/android-install' || 'cmake/vcpkg-triplets' }}
+
+      - name: Set up Windows Python
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: ${{ matrix.windows_arch }}
+      - name: Install Windows native build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install ninja -y --no-progress
+      - name: Set up matching MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.windows_arch }}
+      - name: Select matching Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Resolve dependency recipe and test pack format
+        id: recipe
+        shell: bash
+        working-directory: game
+        run: |
+          python3 -m unittest discover -s comp -p test_dependency_packs.py
+          python3 comp/dependency-packs.py info --target "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if immutable pack already exists
+        id: existing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.recipe.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/dep-release.json" 2>/dev/null; then
+            if python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if not r["isDraft"] else 1)' "$RUNNER_TEMP/dep-release.json"; then
+              python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert {"dependency-pack.zip","dependency-pack.json"} <= {a["name"] for a in r["assets"]}, "Published pack is incomplete"' "$RUNNER_TEMP/dep-release.json"
+              echo "Pack $TAG is already published; no compilation needed."
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned vcpkg
+        if: steps.existing.outputs.build == 'true' && matrix.target != 'android-universal'
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.recipe.outputs.vcpkg_ref }}
+          path: game/.ci/vcpkg
+          persist-credentials: false
+
+      - name: Bootstrap vcpkg on Windows
+        if: steps.existing.outputs.build == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: game
+        run: |
+          & .ci/vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+
+      - name: Build Windows dependency binaries
+        if: steps.existing.outputs.build == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: game
+        run: |
+          python comp/dependency-packs.py install --target "${{ matrix.target }}"
+          if ($LASTEXITCODE -ne 0) { throw "Dependency compilation failed" }
+
+      - name: Build Linux dependencies and tools against glibc 2.31
+        if: steps.existing.outputs.build == 'true' && matrix.target == 'linux-x64'
+        shell: bash
+        working-directory: game
+        run: |
+          docker run --rm -e DEPENDENCY_PACK_BUILD_ONLY=1 \
+            -v "$PWD:$PWD" -w "$PWD" ubuntu:20.04 bash comp/build-linux-compatible.sh
+          sudo chown -R "$(id -u):$(id -g)" .ci
+
+      - name: Build iOS dependency binaries
+        if: steps.existing.outputs.build == 'true' && matrix.target == 'ios-arm64'
+        working-directory: game
+        run: |
+          ./.ci/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          python3 comp/dependency-packs.py install --target ios-arm64
+
+      - name: Create checksummed dependency pack
+        if: steps.existing.outputs.build == 'true'
+        shell: bash
+        working-directory: game
+        run: python3 comp/dependency-packs.py pack --target "${{ matrix.target }}"
+
+      - name: Publish immutable pack release
+        if: steps.existing.outputs.build == 'true'
+        working-directory: game
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.recipe.outputs.tag }}
+          GAME_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/dep-draft.json" 2>/dev/null; then
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["isDraft"], "Refusing to overwrite an immutable published pack"' "$RUNNER_TEMP/dep-draft.json"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+              --title "$TAG" --notes "Precompiled ${{ matrix.target }} dependencies. Recipe source: $GAME_COMMIT. No game executable or signing assets."
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+            pack-output/dependency-pack.zip pack-output/dependency-pack.json --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false

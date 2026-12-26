@@ -10,7 +10,7 @@ on:
         description: 'Full commit SHA of Dorfplatformer-Timetravel containing the dependency lock'
         required: false
         type: string
-        default: 'ebfbbf949f099ca3639fb1b59e6504a3df33b5fc'
+        default: 'e8755308deeb2ccaba734b553370fddd37445fb7'
 
 permissions:
   contents: write
@@ -44,7 +44,7 @@ jobs:
         id: source
         shell: bash
         env:
-          GAME_COMMIT: ${{ inputs.game_commit || 'ebfbbf949f099ca3639fb1b59e6504a3df33b5fc' }}
+          GAME_COMMIT: ${{ inputs.game_commit || 'e8755308deeb2ccaba734b553370fddd37445fb7' }}
         run: |
           set -euo pipefail
           [[ "$GAME_COMMIT" =~ ^[0-9a-f]{40}$ ]]
@@ -53,7 +53,7 @@ jobs:
       - name: Checkout only game dependency recipes
         uses: actions/checkout@v4
         with:
-          repository: Benno111/Dorfplatformer-Timetravel
+          repository: benno11/Dorfplatformer-Timetravel
           ref: ${{ steps.source.outputs.commit }}
           path: game
           persist-credentials: false
